@@ -50,11 +50,12 @@ impl AmountStatisticsPublication {
 }
 
 impl ChainIndexedPublicationScheduler {
-    /// Runs chain-indexed publication, then amount statistics, and returns the chain-indexed
-    /// outcome alone.
+    /// Runs chain-indexed publication, then amount statistics, then site lists, and returns the
+    /// chain-indexed outcome alone.
     pub(super) async fn publish_cycles(&mut self, now: SystemTime) -> Result<()> {
         let chain_indexed = self.publish_cycle(now).await;
         self.publish_amount_statistics_cycle(now).await;
+        self.publish_site_lists_cycle(now).await;
         chain_indexed
     }
 

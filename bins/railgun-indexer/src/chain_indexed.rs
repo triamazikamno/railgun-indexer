@@ -69,6 +69,7 @@ mod catalog_descriptors;
 mod catalogs;
 mod publication;
 mod reuse;
+mod site_lists;
 
 use amount_statistics::AmountStatisticsPublication;
 #[cfg(test)]
@@ -84,6 +85,9 @@ use publication::validate_publication_watermark;
 #[cfg(test)]
 use reuse::FULL_DERIVATION_INTERVAL;
 use reuse::{ChunkReuse, RememberedDataset, chunk_reuse, full_derivation_due};
+use site_lists::SiteListsPublication;
+#[cfg(test)]
+use site_lists::{next_manifest_lists, site_lists_envelope_json};
 
 /// Keeps the tracing target of the moved methods at this module's path.
 const LOG_TARGET: &str = module_path!();
@@ -492,13 +496,15 @@ pub(crate) struct ChainIndexedPublisher {
 }
 
 /// `amount_statistics` holds the amount-statistics IPNS publisher and is `Some` only when
-/// amount-statistics publication is enabled. Both publications report to `status`.
+/// amount-statistics publication is enabled. `site_lists` holds the site-lists IPNS publisher and
+/// is `Some` only when a site-list provider is configured. Every publication reports to `status`.
 pub(crate) async fn run_publication_loop(
     config: Config,
     store: Store,
     ipfs_client: Arc<dyn IpfsClient>,
     publisher: ChainIndexedPublisher,
     amount_statistics: Option<IpnsPublisher>,
+    site_lists: Option<IpnsPublisher>,
     pin_lifecycle: PinLifecycleCoordinator,
     canonicality: ChainCanonicalityCoordinator,
     status: SharedStatus,
@@ -513,6 +519,9 @@ pub(crate) async fn run_publication_loop(
             AmountStatisticsPublication::new(&config, ipns_publisher, status.clone())
         })
         .transpose()?;
+    let site_lists = site_lists
+        .map(|ipns_publisher| SiteListsPublication::new(&config, ipns_publisher, status.clone()))
+        .transpose()?;
     let mut scheduler = ChainIndexedPublicationScheduler {
         config,
         store,
@@ -520,6 +529,7 @@ pub(crate) async fn run_publication_loop(
         signing_key: publisher.signing_key,
         ipns_publisher: publisher.ipns_publisher,
         amount_statistics,
+        site_lists,
         pin_lifecycle,
         canonicality,
         last_ipns_sequence: None,
@@ -880,6 +890,7 @@ struct ChainIndexedPublicationScheduler {
     signing_key: SigningKey,
     ipns_publisher: IpnsPublisher,
     amount_statistics: Option<AmountStatisticsPublication>,
+    site_lists: Option<SiteListsPublication>,
     pin_lifecycle: PinLifecycleCoordinator,
     canonicality: ChainCanonicalityCoordinator,
     last_ipns_sequence: Option<u64>,

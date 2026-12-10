@@ -1,8 +1,10 @@
 use super::*;
 use alloy_primitives::FixedBytes;
 use clap::error::ErrorKind;
+use railgun_indexer_core::config::SiteListProviderConfig;
 use railgun_indexer_core::manifest::ArtifactDescriptor;
 use railgun_indexer_core::publish::ipfs::raw_block_cid;
+use railgun_indexer_core::site_lists::SiteListAdapter;
 use std::collections::BTreeMap;
 
 #[test]
@@ -214,7 +216,7 @@ fn offline_identity_output_matches_vector_and_contains_only_public_values() -> R
 
     assert_eq!(
         output,
-        r#"{"manifest_signing_public_key":"0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8","amount_statistics_ipns_name":"k51qzi5uqu5dkryf96orv3p8eanrw5v1fcluj6e0aw7t8kuexerybwex6p3y1w","v4_ipns_public_key":"0x56f6df3102df0467da6a5adc7ef6ff577fabf2944fd1bd606f6a47464f22abc9","v4_ipns_peer_id":"12D3KooWFfqZkgZyH41hEVExsTkwAEVk9bTmHdLTP99uD1uwWo52","v4_ipns_name":"k51qzi5uqu5dicmabkge4lkunc4bkd198u9xicp5espmw5zdzbafkez7hyh5ft"}"#
+        r#"{"manifest_signing_public_key":"0x03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8","amount_statistics_ipns_name":"k51qzi5uqu5dkryf96orv3p8eanrw5v1fcluj6e0aw7t8kuexerybwex6p3y1w","site_lists_ipns_name":"k51qzi5uqu5dm1wa9bt018ch9jb5lju9hmczajllsxryjnhp9b78bk2ek2jayl","v4_ipns_public_key":"0x56f6df3102df0467da6a5adc7ef6ff577fabf2944fd1bd606f6a47464f22abc9","v4_ipns_peer_id":"12D3KooWFfqZkgZyH41hEVExsTkwAEVk9bTmHdLTP99uD1uwWo52","v4_ipns_name":"k51qzi5uqu5dicmabkge4lkunc4bkd198u9xicp5espmw5zdzbafkez7hyh5ft"}"#
     );
     assert!(!output.contains(&hex::encode(seed)));
     assert_eq!(
@@ -222,8 +224,52 @@ fn offline_identity_output_matches_vector_and_contains_only_public_values() -> R
             .as_object()
             .expect("identity JSON object")
             .len(),
-        5
+        6
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn site_lists_publisher_starts_only_with_a_configured_provider() -> Result<()> {
+    let mut config: Config =
+        serde_yaml::from_str(include_str!("../../../config.railgun-indexer.example.yaml"))
+            .wrap_err("parse example config")?;
+    // A publisher task started after shutdown returns at once.
+    let (_shutdown_tx, shutdown) = watch::channel(true);
+    let site_lists_ipns = || {
+        IpnsPublisher::new_site_lists(
+            &SigningKey::from_bytes(&[5; 32]),
+            IpnsPublisherConfig {
+                bootstrap_peers: Vec::new(),
+                record_lifetime: Duration::from_mins(1),
+                record_ttl: Duration::from_secs(30),
+                publish_timeout: Duration::from_secs(1),
+            },
+        )
+    };
+    let mut tasks = JoinSet::new();
+
+    assert!(spawn_site_lists_ipns(&mut tasks, &config, site_lists_ipns()?, &shutdown).is_none());
+    assert!(tasks.is_empty());
+
+    config
+        .chain_indexed
+        .site_lists
+        .providers
+        .push(SiteListProviderConfig {
+            id: "metamask-eth-phishing-detect".to_owned(),
+            name: "MetaMask".to_owned(),
+            kind: "phishing-hosts".to_owned(),
+            adapter: SiteListAdapter::EthPhishingDetect,
+            repository: "https://github.com/MetaMask/eth-phishing-detect".to_owned(),
+            branch: "main".to_owned(),
+            path: "src/config.json".to_owned(),
+            license_id: "DBAD-1.2".to_owned(),
+            license_url: "https://github.com/MetaMask/eth-phishing-detect/blob/main/LICENSE"
+                .to_owned(),
+        });
+    assert!(spawn_site_lists_ipns(&mut tasks, &config, site_lists_ipns()?, &shutdown).is_some());
+    assert_eq!(tasks.len(), 1);
     Ok(())
 }
 

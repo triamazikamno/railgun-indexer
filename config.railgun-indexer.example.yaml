@@ -113,6 +113,25 @@ chain_indexed:
   amount_statistics:
     enabled: false
 
+  # Mirrors upstream site lists under their own IPNS name. Without providers, no site-list
+  # manifest is published and no upstream is contacted. At most 16 providers, each with a
+  # unique id of lowercase letters, digits and hyphens. Each snapshot is a format-only copy
+  # of the upstream file at the commit its manifest entry names; `verify_site_lists`
+  # checks every entry against that commit.
+  # The provider below mirrors MetaMask's eth-phishing-detect, published under the DBAD 1.2
+  # licence: https://github.com/MetaMask/eth-phishing-detect/blob/main/LICENSE
+  # site_lists:
+  #   providers:
+  #     - id: "metamask-eth-phishing-detect"
+  #       name: "MetaMask"
+  #       kind: "phishing-hosts"
+  #       adapter: "eth_phishing_detect"
+  #       repository: "https://github.com/MetaMask/eth-phishing-detect"
+  #       branch: "main"
+  #       path: "src/config.json"
+  #       license_id: "DBAD-1.2"
+  #       license_url: "https://github.com/MetaMask/eth-phishing-detect/blob/main/LICENSE"
+
   chains:
     - chain_id: 1
       railgun_contract: "0xfa7093cdd9ee6932b4eb2c9e1cde7ce00b1fa4b9"

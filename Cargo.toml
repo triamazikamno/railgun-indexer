@@ -33,11 +33,11 @@ url = "2"
 zeroize = "1"
 zstd = "0.14"
 
-broadcaster-core = { git = "https://github.com/triamazikamno/railgun-rust", rev = "71b65e0922473f1c3ea710bb9705e77e3e2fd2f3" }
-merkletree = { git = "https://github.com/triamazikamno/railgun-rust", rev = "71b65e0922473f1c3ea710bb9705e77e3e2fd2f3" }
-poi = { git = "https://github.com/triamazikamno/railgun-rust", rev = "71b65e0922473f1c3ea710bb9705e77e3e2fd2f3" }
-railgun-indexed-artifacts = { git = "https://github.com/triamazikamno/railgun-rust", rev = "71b65e0922473f1c3ea710bb9705e77e3e2fd2f3" }
-trustless-artifacts = { git = "https://github.com/triamazikamno/railgun-rust", rev = "71b65e0922473f1c3ea710bb9705e77e3e2fd2f3" }
+broadcaster-core = { git = "https://github.com/triamazikamno/railgun-rust", rev = "ef7cf63e977a26081003b88ea122365ec8da62b5" }
+merkletree = { git = "https://github.com/triamazikamno/railgun-rust", rev = "ef7cf63e977a26081003b88ea122365ec8da62b5" }
+poi = { git = "https://github.com/triamazikamno/railgun-rust", rev = "ef7cf63e977a26081003b88ea122365ec8da62b5" }
+railgun-indexed-artifacts = { git = "https://github.com/triamazikamno/railgun-rust", rev = "ef7cf63e977a26081003b88ea122365ec8da62b5" }
+trustless-artifacts = { git = "https://github.com/triamazikamno/railgun-rust", rev = "ef7cf63e977a26081003b88ea122365ec8da62b5" }
 
 [profile.release]
 opt-level = 3

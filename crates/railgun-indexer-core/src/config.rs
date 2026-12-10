@@ -1,4 +1,5 @@
-use crate::manifest::IndexedDatasetKind;
+use crate::manifest::{IndexedDatasetKind, SITE_LISTS_MAX_ENTRIES, validate_site_list_provider_id};
+use crate::site_lists::{SiteListAdapter, github_repository};
 use alloy_primitives::{Address, FixedBytes};
 use serde::{Deserialize, Deserializer};
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -101,6 +102,8 @@ pub struct ChainIndexedDatasetConfig {
     pub commitment_chunk_row_limit: u64,
     #[serde(default)]
     pub amount_statistics: AmountStatisticsConfig,
+    #[serde(default)]
+    pub site_lists: SiteListsConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -109,6 +112,30 @@ pub struct AmountStatisticsConfig {
     /// Publishes amount statistics after each chain-indexed cycle. Operators opt in.
     #[serde(default)]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteListsConfig {
+    /// Upstream lists to mirror. With none, no site-list manifest is published and no upstream
+    /// is contacted.
+    #[serde(default)]
+    pub providers: Vec<SiteListProviderConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteListProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub adapter: SiteListAdapter,
+    /// `https://github.com/<owner>/<repo>`, as the manifest names it.
+    pub repository: String,
+    pub branch: String,
+    pub path: String,
+    pub license_id: String,
+    pub license_url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -251,8 +278,29 @@ impl Config {
             return Err(ConfigValidationError::ZeroPerPairConcurrencyLimit);
         }
         self.validate_chain_indexed()?;
+        self.validate_site_lists()?;
         let _pool_size = self.postgres_max_connections()?;
 
+        Ok(())
+    }
+
+    fn validate_site_lists(&self) -> Result<(), ConfigValidationError> {
+        let providers = &self.chain_indexed.site_lists.providers;
+        if providers.len() > SITE_LISTS_MAX_ENTRIES {
+            return Err(ConfigValidationError::TooManySiteListProviders {
+                configured: providers.len(),
+                maximum: SITE_LISTS_MAX_ENTRIES,
+            });
+        }
+        let mut seen_ids = HashSet::new();
+        for provider in providers {
+            validate_site_list_provider(provider)?;
+            if !seen_ids.insert(provider.id.as_str()) {
+                return Err(ConfigValidationError::DuplicateSiteListProviderId(
+                    provider.id.clone(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -387,6 +435,30 @@ impl Config {
     }
 }
 
+fn validate_site_list_provider(
+    provider: &SiteListProviderConfig,
+) -> Result<(), ConfigValidationError> {
+    if validate_site_list_provider_id(&provider.id).is_err() {
+        return Err(ConfigValidationError::InvalidSiteListProviderId(
+            provider.id.clone(),
+        ));
+    }
+    if provider.kind != provider.adapter.kind() {
+        return Err(ConfigValidationError::SiteListKindMismatch {
+            id: provider.id.clone(),
+            kind: provider.kind.clone(),
+            adapter_kind: provider.adapter.kind(),
+        });
+    }
+    if github_repository(&provider.repository).is_none() {
+        return Err(ConfigValidationError::InvalidSiteListRepository {
+            id: provider.id.clone(),
+            repository: provider.repository.clone(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigValidationError {
     #[error("list_keys must contain at least one POI list key")]
@@ -483,6 +555,26 @@ pub enum ConfigValidationError {
         transaction_hash: String,
         railgun_transaction_index: u64,
     },
+    #[error(
+        "chain_indexed.site_lists.providers has {configured} providers, exceeding maximum {maximum}"
+    )]
+    TooManySiteListProviders { configured: usize, maximum: usize },
+    #[error(
+        "invalid site list provider id {0:?}; ids are 1 to 64 bytes of lowercase ASCII letters, digits and hyphens"
+    )]
+    InvalidSiteListProviderId(String),
+    #[error("duplicate site list provider id {0}")]
+    DuplicateSiteListProviderId(String),
+    #[error("site list provider {id} has kind {kind:?}, but its adapter produces {adapter_kind}")]
+    SiteListKindMismatch {
+        id: String,
+        kind: String,
+        adapter_kind: &'static str,
+    },
+    #[error(
+        "site list provider {id} repository {repository} is not a https://github.com/<owner>/<repo> URL"
+    )]
+    InvalidSiteListRepository { id: String, repository: String },
     #[error("postgres connection failed")]
     Postgres(#[from] sqlx::Error),
 }
@@ -559,7 +651,23 @@ mod tests {
                 public_txid_chunk_row_limit: 1_000,
                 commitment_chunk_row_limit: 1_000,
                 amount_statistics: AmountStatisticsConfig::default(),
+                site_lists: SiteListsConfig::default(),
             },
+        }
+    }
+
+    fn metamask_provider() -> SiteListProviderConfig {
+        SiteListProviderConfig {
+            id: "metamask-eth-phishing-detect".to_string(),
+            name: "MetaMask".to_string(),
+            kind: "phishing-hosts".to_string(),
+            adapter: SiteListAdapter::EthPhishingDetect,
+            repository: "https://github.com/MetaMask/eth-phishing-detect".to_string(),
+            branch: "main".to_string(),
+            path: "src/config.json".to_string(),
+            license_id: "DBAD-1.2".to_string(),
+            license_url: "https://github.com/MetaMask/eth-phishing-detect/blob/main/LICENSE"
+                .to_string(),
         }
     }
 
@@ -658,6 +766,101 @@ mod tests {
         );
         assert_eq!(config.chain_indexed.tail_safety_block_span, 1_000);
         assert_eq!(config.chain_indexed.public_txid_chunk_row_limit, 10_000);
+    }
+
+    #[test]
+    fn site_list_providers_deserialize_from_the_documented_shape() {
+        let site_lists: SiteListsConfig = serde_json::from_value(serde_json::json!({
+            "providers": [{
+                "id": "metamask-eth-phishing-detect",
+                "name": "MetaMask",
+                "kind": "phishing-hosts",
+                "adapter": "eth_phishing_detect",
+                "repository": "https://github.com/MetaMask/eth-phishing-detect",
+                "branch": "main",
+                "path": "src/config.json",
+                "license_id": "DBAD-1.2",
+                "license_url": "https://github.com/MetaMask/eth-phishing-detect/blob/main/LICENSE"
+            }]
+        }))
+        .expect("site list config should deserialize");
+        assert_eq!(site_lists.providers, [metamask_provider()]);
+    }
+
+    #[test]
+    fn site_list_providers_are_bounded_at_startup_validation() {
+        let mut config = valid_config();
+        config.validate().expect("an empty provider list is valid");
+        config.chain_indexed.site_lists.providers = vec![metamask_provider()];
+        config.validate().expect("MetaMask provider is valid");
+
+        for id in ["MetaMask", "meta mask", "métamask", ""] {
+            config.chain_indexed.site_lists.providers[0].id = id.to_string();
+            let error = config.validate().expect_err("invalid provider id");
+            assert!(
+                matches!(
+                    &error,
+                    ConfigValidationError::InvalidSiteListProviderId(actual) if actual == id
+                ),
+                "{error:?}"
+            );
+        }
+
+        config.chain_indexed.site_lists.providers = vec![metamask_provider(), metamask_provider()];
+        let error = config.validate().expect_err("duplicate provider id");
+        assert_eq!(
+            error.to_string(),
+            "duplicate site list provider id metamask-eth-phishing-detect"
+        );
+
+        config.chain_indexed.site_lists.providers = (0..=SITE_LISTS_MAX_ENTRIES)
+            .map(|index| SiteListProviderConfig {
+                id: format!("provider-{index}"),
+                ..metamask_provider()
+            })
+            .collect();
+        let error = config.validate().expect_err("17 providers");
+        assert!(
+            matches!(
+                error,
+                ConfigValidationError::TooManySiteListProviders {
+                    configured: 17,
+                    maximum: 16
+                }
+            ),
+            "{error:?}"
+        );
+
+        config.chain_indexed.site_lists.providers = vec![SiteListProviderConfig {
+            kind: "phishing-addresses".to_string(),
+            ..metamask_provider()
+        }];
+        let error = config
+            .validate()
+            .expect_err("kind the adapter does not produce");
+        assert!(
+            matches!(error, ConfigValidationError::SiteListKindMismatch { .. }),
+            "{error:?}"
+        );
+
+        for repository in [
+            "https://github.com/MetaMask",
+            "https://github.com/MetaMask/eth-phishing-detect/tree/main",
+            "https://gitlab.com/MetaMask/eth-phishing-detect",
+        ] {
+            config.chain_indexed.site_lists.providers = vec![SiteListProviderConfig {
+                repository: repository.to_string(),
+                ..metamask_provider()
+            }];
+            let error = config.validate().expect_err("unreadable repository URL");
+            assert!(
+                matches!(
+                    error,
+                    ConfigValidationError::InvalidSiteListRepository { .. }
+                ),
+                "{repository}: {error:?}"
+            );
+        }
     }
 
     #[test]

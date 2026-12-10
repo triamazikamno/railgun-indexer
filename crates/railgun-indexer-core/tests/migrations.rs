@@ -29,7 +29,9 @@ use railgun_indexer_core::manifest::{
     AmountStatisticsChainEntry, AmountStatisticsCoveredBlock, AmountStatisticsManifest,
     AmountStatisticsSnapshotDescriptor, ChainScope, ChainType, CompressionAlgorithm,
     IndexedArtifactManifest, IndexedArtifactRange, IndexedArtifactRangeKind,
-    IndexedDatasetKind as ManifestIndexedDatasetKind, PublisherIdentity, content_hash,
+    IndexedDatasetKind as ManifestIndexedDatasetKind, PublisherIdentity, SiteListCompression,
+    SiteListEntry, SiteListLicense, SiteListSnapshotDescriptor, SiteListUpstream,
+    SiteListsManifest, SiteListsManifestEnvelope, content_hash,
 };
 use railgun_indexer_core::publication_sequence::PoiPublicationSequenceAllocator;
 use railgun_indexer_core::publish::ipfs::{IpfsClient, IpfsError, raw_block_cid};
@@ -357,7 +359,7 @@ async fn migrations_skip_when_schema_version_is_current() -> Result<(), Box<dyn 
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO poi_indexer_schema_version (id, version, applied_at) VALUES (TRUE, 24, now())",
+        "INSERT INTO poi_indexer_schema_version (id, version, applied_at) VALUES (TRUE, 25, now())",
     )
     .execute(&pool)
     .await?;
@@ -365,7 +367,7 @@ async fn migrations_skip_when_schema_version_is_current() -> Result<(), Box<dyn 
     run_migrations(&pool).await?;
 
     assert!(!table_exists(&pool, "poi_events").await?);
-    assert_eq!(schema_version(&pool).await?, 24);
+    assert_eq!(schema_version(&pool).await?, 25);
 
     Ok(())
 }
@@ -565,7 +567,7 @@ async fn v15_invalidates_preexisting_pending_reconciliation_until_newer_channel_
 
     run_migrations(&pool).await?;
 
-    assert_eq!(schema_version(&pool).await?, 24);
+    assert_eq!(schema_version(&pool).await?, 25);
     let v4_invalidated: Option<i64> = sqlx::query_scalar(
         "SELECT EXTRACT(EPOCH FROM reconciliation_invalidated_at)::BIGINT \
          FROM published_poi_v4_manifests WHERE cid = $1",
@@ -940,7 +942,7 @@ async fn v11_conservatively_backfills_active_manifest_artifact_references()
 
     run_migrations(&pool).await?;
 
-    assert_eq!(schema_version(&pool).await?, 24);
+    assert_eq!(schema_version(&pool).await?, 25);
     let references: Vec<(String, String)> = sqlx::query_as(
         r"
         SELECT manifest.cid, reference.artifact_cid
@@ -1052,7 +1054,7 @@ async fn v15_to_v17_invalidates_bodyless_indexed_pending_and_replaces_at_higher_
 
     run_migrations(&pool).await?;
 
-    assert_eq!(schema_version(&pool).await?, 24);
+    assert_eq!(schema_version(&pool).await?, 25);
     assert_eq!(store.last_chain_indexed_ipns_sequence().await?, Some(17));
     assert!(
         Audit::pending_indexed_manifest_publication(&pool, &trusted_publisher_pubkey)
@@ -1222,7 +1224,7 @@ async fn v16_to_v17_invalidates_bodyless_indexed_pending_without_lowering_sequen
 
     run_migrations(&pool).await?;
 
-    assert_eq!(schema_version(&pool).await?, 24);
+    assert_eq!(schema_version(&pool).await?, 25);
     assert_eq!(store.last_chain_indexed_ipns_sequence().await?, Some(30));
     let state: (bool, bool, bool) = sqlx::query_as(
         "SELECT reconciliation_invalidated_at IS NOT NULL, \
@@ -1642,7 +1644,7 @@ async fn unshield_preimage_migration_backfill_and_new_ingest_roundtrip()
     .await?;
 
     run_migrations(&pool).await?;
-    assert_eq!(schema_version(&pool).await?, 24);
+    assert_eq!(schema_version(&pool).await?, 25);
     assert!(
         !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
@@ -2864,7 +2866,7 @@ async fn v23_drops_unpinned_legacy_tables_and_keeps_current_publications()
 
     run_migrations(&pool).await?;
 
-    assert_eq!(schema_version(&pool).await?, 24);
+    assert_eq!(schema_version(&pool).await?, 25);
     for table in LEGACY_PUBLICATION_TABLES {
         assert!(!table_exists(&pool, table).await?, "{table}");
     }
@@ -2874,6 +2876,138 @@ async fn v23_drops_unpinned_legacy_tables_and_keeps_current_publications()
             .await?;
     assert_eq!(one_pending_index, None);
     assert_eq!(publication_states(&pool).await?, states);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v25_adds_site_list_tables_to_a_v24_database_and_their_store_roundtrips()
+-> Result<(), Box<dyn std::error::Error>> {
+    let node = match Postgres::default().start().await {
+        Ok(node) => node,
+        Err(err) if is_docker_unavailable(&err) => {
+            eprintln!("skipping V25 site-list migration test: Docker is unavailable");
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let connection_string = format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+        node.get_host_port_ipv4(5432).await?
+    );
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&connection_string)
+        .await?;
+    run_migrations(&pool).await?;
+    let site_list_tables = [
+        "published_site_lists_manifest_snapshots",
+        "published_site_lists_manifests",
+        "published_site_lists_snapshots",
+        "site_lists_provider_state",
+    ];
+    sqlx::query(&format!("DROP TABLE {}", site_list_tables.join(", ")))
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE poi_indexer_schema_version SET version = 24 WHERE id = TRUE")
+        .execute(&pool)
+        .await?;
+    let store = Store::new(pool.clone());
+    let mut tx = store.begin().await?;
+    record_statistics_manifest(
+        &mut tx,
+        &raw_block_cid(b"v24 statistics manifest")?,
+        1,
+        &raw_block_cid(b"v24 statistics snapshot")?,
+    )
+    .await?;
+    tx.commit().await?;
+
+    run_migrations(&pool).await?;
+
+    assert_eq!(schema_version(&pool).await?, 25);
+    for table in site_list_tables {
+        assert!(table_exists(&pool, table).await?, "{table}");
+    }
+    assert_eq!(
+        row_count(&pool, "published_amount_statistics_manifests").await?,
+        1
+    );
+
+    let sequence = store.reserve_site_lists_sequence(10).await?;
+    assert_eq!(sequence, 10);
+    assert_eq!(store.reserve_site_lists_sequence(0).await?, 11);
+
+    let snapshot_cid = raw_block_cid(b"v25 site-list snapshot")?;
+    let manifest_cid = raw_block_cid(b"v25 site-list manifest")?;
+    let entry = SiteListEntry {
+        id: "metamask-eth-phishing-detect".to_string(),
+        name: "MetaMask".to_string(),
+        kind: "phishing-hosts".to_string(),
+        upstream: SiteListUpstream {
+            repository: "https://github.com/MetaMask/eth-phishing-detect".to_string(),
+            path: "src/config.json".to_string(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        },
+        license: SiteListLicense {
+            id: "DBAD-1.2".to_string(),
+            url: "https://github.com/MetaMask/eth-phishing-detect/blob/main/LICENSE".to_string(),
+        },
+        snapshot: SiteListSnapshotDescriptor {
+            cid: snapshot_cid.to_string(),
+            sha256: FixedBytes::from([8_u8; 32]),
+            byte_size: 64,
+            encoding_version: 1,
+            compression: SiteListCompression::Known(CompressionAlgorithm::Zstd),
+        },
+    };
+    let manifest = SiteListsManifest {
+        format_version: 1,
+        issued_at_ms: sequence,
+        sequence,
+        publisher: PublisherIdentity::ed25519(FixedBytes::ZERO),
+        lists: vec![entry.clone()],
+    };
+    let envelope_json = serde_json::to_string(&SiteListsManifestEnvelope::sign(
+        &manifest,
+        &SigningKey::from_bytes(&[9_u8; 32]),
+    )?)?;
+    let mut tx = store.begin().await?;
+    Audit::record_site_list_snapshot_pin(&mut tx, &entry, &snapshot_cid, 256).await?;
+    Audit::record_site_lists_manifest_pin(&mut tx, &manifest_cid, &manifest, &envelope_json)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(
+        Audit::live_site_list_snapshot_cid(&pool, &entry).await?,
+        Some(snapshot_cid)
+    );
+    assert!(Audit::active_site_lists_manifest(&pool).await?.is_none());
+
+    let mut tx = store.begin().await?;
+    Audit::record_site_lists_manifest_ipns_publication(&mut tx, &manifest_cid, sequence).await?;
+    tx.commit().await?;
+    let active = Audit::active_site_lists_manifest(&pool)
+        .await?
+        .expect("active site-list manifest");
+    assert_eq!(active.cid, manifest_cid.to_string());
+    assert_eq!(active.sequence, sequence);
+    assert_eq!(active.manifest.lists, manifest.lists);
+
+    store.record_site_list_check(&entry.id, None).await?;
+    store
+        .record_site_list_check(&entry.id, Some("upstream answered with HTTP status 429"))
+        .await?;
+    let states = store.site_list_provider_states().await?;
+    assert_eq!(states.len(), 1);
+    let state = &states[0];
+    assert_eq!(state.provider_id, entry.id);
+    assert_eq!(state.published_commit, Some(entry.upstream.commit));
+    assert!(state.last_success_unix_seconds.is_some());
+    assert_eq!(
+        state.last_failure.as_deref(),
+        Some("upstream answered with HTTP status 429")
+    );
+    assert!(state.last_failure_unix_seconds.is_some());
 
     Ok(())
 }
@@ -2939,6 +3073,74 @@ async fn retention_keeps_statistics_snapshots_of_active_and_pending_manifests()
             superseded_snapshot.to_string()
         ])
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Docker PostgreSQL"]
+async fn retention_keeps_site_list_snapshots_of_active_and_pending_manifests()
+-> Result<(), Box<dyn std::error::Error>> {
+    let node = Postgres::default().start().await?;
+    let connection_string = format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+        node.get_host_port_ipv4(5432).await?
+    );
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&connection_string)
+        .await?;
+    run_migrations(&pool).await?;
+    let store = Store::new(pool.clone());
+    let superseded_snapshot = raw_block_cid(b"superseded site-list snapshot")?;
+    let active_snapshot = raw_block_cid(b"active site-list snapshot")?;
+    let pending_snapshot = raw_block_cid(b"pending site-list snapshot")?;
+    let superseded_manifest = raw_block_cid(b"superseded site-list manifest")?;
+    let active_manifest = raw_block_cid(b"active site-list manifest")?;
+    let pending_manifest = raw_block_cid(b"pending site-list manifest")?;
+
+    let mut tx = store.begin().await?;
+    record_site_list_manifest(&mut tx, &superseded_manifest, 1, &superseded_snapshot).await?;
+    Audit::record_site_lists_manifest_ipns_publication(&mut tx, &superseded_manifest, 1).await?;
+    record_site_list_manifest(&mut tx, &active_manifest, 2, &active_snapshot).await?;
+    Audit::record_site_lists_manifest_ipns_publication(&mut tx, &active_manifest, 2).await?;
+    record_site_list_manifest(&mut tx, &pending_manifest, 3, &pending_snapshot).await?;
+    tx.commit().await?;
+    // Every row is older than the retention cutoff below.
+    sqlx::query(
+        "UPDATE published_site_lists_snapshots \
+         SET published_at = to_timestamp(100), last_referenced_at = to_timestamp(100)",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "UPDATE published_site_lists_manifests \
+         SET published_at = to_timestamp(100), \
+             superseded_at = CASE WHEN superseded_at IS NULL THEN NULL ELSE to_timestamp(100) END",
+    )
+    .execute(&pool)
+    .await?;
+
+    let ipfs_client = RecordingIpfsClient::default();
+    let sweep = Retention::sweep(
+        &pool,
+        &ipfs_client,
+        UNIX_EPOCH + Duration::from_secs(200),
+        Duration::from_secs(50),
+    )
+    .await?;
+
+    assert_eq!(
+        sorted_cids(sweep.unpinned_cids),
+        sorted_strings([
+            superseded_manifest.to_string(),
+            superseded_snapshot.to_string()
+        ])
+    );
+    // The sweep marks the superseded rows unpinned, so only the live snapshots stay referenced.
+    assert!(!Audit::publication_cid_is_referenced(&pool, &superseded_snapshot).await?);
+    assert!(Audit::publication_cid_is_referenced(&pool, &active_snapshot).await?);
+    assert!(Audit::publication_cid_is_referenced(&pool, &pending_snapshot).await?);
 
     Ok(())
 }
@@ -3514,6 +3716,52 @@ async fn record_statistics_manifest(
         chains: vec![entry],
     };
     Audit::record_amount_statistics_manifest_pin(tx, manifest_cid, &manifest, "{}").await?;
+    Ok(())
+}
+
+/// Records a snapshot pinned for upstream commit `sequence` and a pending manifest that
+/// references it.
+async fn record_site_list_manifest(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    manifest_cid: &Cid,
+    sequence: u64,
+    snapshot_cid: &Cid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let entry = SiteListEntry {
+        id: "metamask-eth-phishing-detect".to_string(),
+        name: "MetaMask".to_string(),
+        kind: "phishing-hosts".to_string(),
+        upstream: SiteListUpstream {
+            repository: "https://github.com/MetaMask/eth-phishing-detect".to_string(),
+            path: "src/config.json".to_string(),
+            commit: format!("{sequence:040x}"),
+        },
+        license: SiteListLicense {
+            id: "DBAD-1.2".to_string(),
+            url: "https://github.com/MetaMask/eth-phishing-detect/blob/main/LICENSE".to_string(),
+        },
+        snapshot: SiteListSnapshotDescriptor {
+            cid: snapshot_cid.to_string(),
+            sha256: FixedBytes::from([8_u8; 32]),
+            byte_size: 64,
+            encoding_version: 1,
+            compression: SiteListCompression::Known(CompressionAlgorithm::Zstd),
+        },
+    };
+    Audit::record_site_list_snapshot_pin(tx, &entry, snapshot_cid, 256).await?;
+    let manifest = SiteListsManifest {
+        format_version: 1,
+        issued_at_ms: sequence,
+        sequence,
+        publisher: PublisherIdentity::ed25519(FixedBytes::ZERO),
+        lists: vec![entry],
+    };
+    // Activation reads the entries back from the envelope, so it must be a real one.
+    let envelope_json = serde_json::to_string(&SiteListsManifestEnvelope::sign(
+        &manifest,
+        &SigningKey::from_bytes(&[9_u8; 32]),
+    )?)?;
+    Audit::record_site_lists_manifest_pin(tx, manifest_cid, &manifest, &envelope_json).await?;
     Ok(())
 }
 

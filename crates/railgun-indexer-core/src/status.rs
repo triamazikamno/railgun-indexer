@@ -1,4 +1,5 @@
 use crate::manifest::{IndexedArtifactRange, IndexedDatasetKind};
+use crate::store::StoredSiteListProviderState;
 use alloy_primitives::{FixedBytes, hex};
 use poi::artifacts::v4::ManifestEntry;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,8 @@ pub struct Status {
     pub last_retention_sweep: Option<RetentionSweepStatus>,
     /// Absent while amount-statistics publication is disabled or has not run.
     pub amount_statistics: Option<AmountStatisticsPublicationStatus>,
+    /// Absent while no site-list provider is configured or until the first cycle runs.
+    pub site_lists: Option<SiteListsPublicationStatus>,
     /// Remembered chunks a periodic full derivation found stale since the process started.
     pub chain_indexed_reuse_mismatches: Vec<ChainIndexedReuseMismatch>,
 }
@@ -51,6 +54,7 @@ impl Status {
             poi_artifact_publication: None,
             last_retention_sweep: None,
             amount_statistics: None,
+            site_lists: None,
             chain_indexed_reuse_mismatches: Vec::new(),
         }
     }
@@ -201,6 +205,23 @@ impl Status {
     /// Records how the last amount-statistics cycle ended; `None` means it succeeded.
     pub fn record_amount_statistics_error(&mut self, error: Option<String>) {
         self.amount_statistics.get_or_insert_default().last_error = error;
+    }
+
+    /// Records the active site-lists manifest.
+    pub fn record_site_lists_publication(&mut self, manifest_cid: String, sequence: u64) {
+        let status = self.site_lists.get_or_insert_default();
+        status.manifest_cid = Some(manifest_cid);
+        status.sequence = Some(sequence);
+    }
+
+    /// Replaces the configured providers' published commits and last checks.
+    pub fn record_site_list_providers(&mut self, providers: Vec<StoredSiteListProviderState>) {
+        self.site_lists.get_or_insert_default().providers = providers;
+    }
+
+    /// Records how the last site-list cycle ended; `None` means it succeeded.
+    pub fn record_site_lists_error(&mut self, error: Option<String>) {
+        self.site_lists.get_or_insert_default().last_error = error;
     }
 
     pub fn record_chain_indexed_reuse_mismatch(
@@ -372,6 +393,16 @@ pub struct AmountStatisticsChainFailure {
     pub chain_id: u64,
     pub railgun_contract: String,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteListsPublicationStatus {
+    pub manifest_cid: Option<String>,
+    pub sequence: Option<u64>,
+    pub last_error: Option<String>,
+    /// Each configured provider that has been checked, with the commit the active manifest
+    /// names, the time of the last successful check and the last failure.
+    pub providers: Vec<StoredSiteListProviderState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

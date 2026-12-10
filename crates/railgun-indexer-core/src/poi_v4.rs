@@ -1,11 +1,12 @@
 use crate::blocked::content_hash;
 use crate::store::StoredEvent;
+use crate::verify::verify_poi_event;
 use alloy_primitives::{FixedBytes, hex};
 use poi::artifacts::v4::{
     CHECKPOINT_EVENT_SPAN, CheckpointCatalog, Error as PoiArtifactError, EventArtifact,
     EventArtifactDescriptor, EventArtifactKind, Scope,
 };
-use poi::artifacts::{ArtifactDescriptor, SnapshotEvent, verify_poi_event};
+use poi::artifacts::{ArtifactDescriptor, SnapshotEvent};
 use poi::cache::{PoiCache, PoiCacheError, PoiCacheIdentity};
 use poi::poi::SignedPoiEvent;
 use std::collections::BTreeMap;

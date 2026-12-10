@@ -20,6 +20,10 @@ use testcontainers_modules::testcontainers::ContainerAsync;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tokio::io::AsyncReadExt;
 
+mod site_list_publication;
+
+use site_list_publication::{COMMIT_A, MockUpstream, enable_site_lists, spawn_upstream};
+
 #[tokio::test]
 #[ignore = "requires Docker PostgreSQL"]
 async fn pending_reconciliation_rejects_rotated_signer_before_provider_or_ipns() -> Result<()> {
@@ -868,8 +872,8 @@ async fn stalled_statistics_rpc_times_out_and_releases_the_canonicality_lease() 
 #[ignore = "requires Docker PostgreSQL"]
 async fn chain_indexed_manifest_bytes_are_identical_with_statistics_enabled_and_disabled()
 -> Result<()> {
-    let disabled = chain_indexed_manifest_json(false).await?;
-    let enabled = chain_indexed_manifest_json(true).await?;
+    let (disabled, _) = published_manifests_json(false, false).await?;
+    let (enabled, _) = published_manifests_json(true, false).await?;
 
     assert_eq!(enabled, disabled);
     Ok(())
@@ -1249,6 +1253,7 @@ fn reconciliation_scheduler(
         signing_key,
         ipns_publisher,
         amount_statistics: None,
+        site_lists: None,
         pin_lifecycle: PinLifecycleCoordinator::default(),
         canonicality: ChainCanonicalityCoordinator::default(),
         last_ipns_sequence: None,
@@ -1474,8 +1479,12 @@ const fn statistics_scope() -> ChainScope {
     }
 }
 
-/// Publishes one cycle on a fresh database and returns the chain-indexed manifest body.
-async fn chain_indexed_manifest_json(statistics_enabled: bool) -> Result<String> {
+/// Publishes one cycle on a fresh database and returns the chain-indexed manifest body and the
+/// amount-statistics manifest envelope, if one was pinned.
+async fn published_manifests_json(
+    statistics_enabled: bool,
+    site_lists_enabled: bool,
+) -> Result<(String, Option<String>)> {
     let (_postgres, store) = reconciliation_store().await?;
     seed_statistics_chain(&store).await?;
     let ipfs = Arc::new(ReconciliationIpfs::default());
@@ -1505,8 +1514,14 @@ async fn chain_indexed_manifest_json(statistics_enabled: bool) -> Result<String>
         let (_status, asserter, _) = enable_statistics(&mut scheduler)?;
         asserter.push_success(&statistics_block_json());
     }
+    if site_lists_enabled {
+        enable_site_lists(
+            &mut scheduler,
+            &spawn_upstream(MockUpstream::at(COMMIT_A)).await?,
+        )?;
+    }
 
-    // Neither IPNS task runs, so the chain-indexed step fails after recording its manifest.
+    // No IPNS task runs, so the chain-indexed step fails after recording its manifest.
     let _ = scheduler
         .publish_cycles(UNIX_EPOCH + Duration::from_secs(STATISTICS_BLOCK_TIMESTAMP))
         .await
@@ -1517,11 +1532,19 @@ async fn chain_indexed_manifest_json(statistics_enabled: bool) -> Result<String>
             .fetch_one(store.pool())
             .await?;
     assert_eq!(snapshots, i64::from(statistics_enabled));
-    Ok(
-        sqlx::query_scalar("SELECT manifest_json FROM published_indexed_manifests")
+    let site_list_manifests: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM published_site_lists_manifests")
             .fetch_one(store.pool())
-            .await?,
-    )
+            .await?;
+    assert_eq!(site_list_manifests, i64::from(site_lists_enabled));
+    let chain_indexed = sqlx::query_scalar("SELECT manifest_json FROM published_indexed_manifests")
+        .fetch_one(store.pool())
+        .await?;
+    let statistics =
+        sqlx::query_scalar("SELECT envelope_json FROM published_amount_statistics_manifests")
+            .fetch_optional(store.pool())
+            .await?;
+    Ok((chain_indexed, statistics))
 }
 
 /// Enables statistics for `statistics_scope` with a mocked RPC provider. The returned status is

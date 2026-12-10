@@ -33,7 +33,7 @@ use railgun_indexer_core::publish::ipfs::{
 use railgun_indexer_core::publish::ipns::{
     IpnsPublisher, IpnsPublisherConfig, IpnsPublisherTask, ManifestIpnsPublisher,
     PublisherIdentities, amount_statistics_public_identity, signing_key_peer_id,
-    v4_poi_public_identity, validate_publisher_identities,
+    site_lists_public_identity, v4_poi_public_identity, validate_publisher_identities,
 };
 use railgun_indexer_core::publisher_lock::{
     PUBLISHER_ADVISORY_LOCK_NAME, try_acquire_publisher_lock,
@@ -238,6 +238,7 @@ async fn main() -> Result<()> {
         (v4_poi_ipns_publisher, v4_poi_ipns_task),
         (chain_indexed_ipns_publisher, chain_indexed_ipns_task),
         amount_statistics_ipns,
+        site_lists_ipns,
     ] = init_ipns_publishers(&publisher_key, &chain_indexed_publisher_key, ipns_config)?;
     let poi_v4_ipns_name = v4_poi_ipns_publisher
         .ipns_name()
@@ -281,27 +282,30 @@ async fn main() -> Result<()> {
         },
         chain_indexed_ipns_task,
         amount_statistics_ipns,
+        site_lists_ipns,
         status_listener,
         status,
     )
     .await
 }
 
-/// Builds the v4 POI, chain-indexed and amount-statistics IPNS publishers, in that order, and
-/// refuses to start on a publication identity collision that `validate_publisher_identities`
-/// rejects.
+/// Builds the v4 POI, chain-indexed, amount-statistics and site-lists IPNS publishers, in that
+/// order, and refuses to start on a publication identity collision that
+/// `validate_publisher_identities` rejects.
 fn init_ipns_publishers(
     publisher_key: &SigningKey,
     chain_indexed_publisher_key: &SigningKey,
     ipns_config: IpnsPublisherConfig,
-) -> Result<[(IpnsPublisher, IpnsPublisherTask); 3]> {
+) -> Result<[(IpnsPublisher, IpnsPublisherTask); 4]> {
     let v4_poi = IpnsPublisher::new_v4_poi(publisher_key, ipns_config.clone())
         .wrap_err("initialize v4 POI IPNS publisher")?;
     let chain_indexed = IpnsPublisher::new(chain_indexed_publisher_key, ipns_config.clone())
         .wrap_err("initialize chain-indexed IPNS publisher")?;
     let amount_statistics =
-        IpnsPublisher::new_amount_statistics(chain_indexed_publisher_key, ipns_config)
+        IpnsPublisher::new_amount_statistics(chain_indexed_publisher_key, ipns_config.clone())
             .wrap_err("initialize amount-statistics IPNS publisher")?;
+    let site_lists = IpnsPublisher::new_site_lists(chain_indexed_publisher_key, ipns_config)
+        .wrap_err("initialize site-lists IPNS publisher")?;
     let legacy_poi =
         signing_key_peer_id(publisher_key).wrap_err("derive legacy POI IPNS identity")?;
     validate_publisher_identities(&PublisherIdentities {
@@ -309,15 +313,17 @@ fn init_ipns_publishers(
         chain_indexed: chain_indexed.0.peer_id(),
         legacy_poi,
         amount_statistics: amount_statistics.0.peer_id(),
+        site_lists: site_lists.0.peer_id(),
     })
     .wrap_err("validate publisher identities")?;
-    Ok([v4_poi, chain_indexed, amount_statistics])
+    Ok([v4_poi, chain_indexed, amount_statistics, site_lists])
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct V4PoiPublicIdentityOutput {
     manifest_signing_public_key: String,
     amount_statistics_ipns_name: String,
+    site_lists_ipns_name: String,
     v4_ipns_public_key: String,
     v4_ipns_peer_id: String,
     v4_ipns_name: String,
@@ -334,9 +340,12 @@ fn v4_poi_public_identity_json(signing_key: &SigningKey) -> Result<String> {
     let identity = v4_poi_public_identity(signing_key).wrap_err("derive v4 POI public identity")?;
     let amount_statistics = amount_statistics_public_identity(signing_key)
         .wrap_err("derive amount-statistics public identity")?;
+    let site_lists =
+        site_lists_public_identity(signing_key).wrap_err("derive site-list public identity")?;
     let output = V4PoiPublicIdentityOutput {
         manifest_signing_public_key: hex::encode_prefixed(signing_key.verifying_key().to_bytes()),
         amount_statistics_ipns_name: amount_statistics.ipns_name,
+        site_lists_ipns_name: site_lists.ipns_name,
         v4_ipns_public_key: hex::encode_prefixed(identity.ed25519_public_key),
         v4_ipns_peer_id: identity.peer_id.to_string(),
         v4_ipns_name: identity.ipns_name,
@@ -394,6 +403,7 @@ async fn run_background_tasks(
     chain_indexed_publisher: chain_indexed::ChainIndexedPublisher,
     chain_indexed_ipns_task: IpnsPublisherTask,
     amount_statistics_ipns: (IpnsPublisher, IpnsPublisherTask),
+    site_lists_ipns: (IpnsPublisher, IpnsPublisherTask),
     status_listener: TcpListener,
     status: SharedStatus,
 ) -> Result<()> {
@@ -469,6 +479,8 @@ async fn run_background_tasks(
         });
         let amount_statistics_ipns_publisher =
             spawn_amount_statistics_ipns(&mut tasks, &config, amount_statistics_ipns, &shutdown_rx);
+        let site_lists_ipns_publisher =
+            spawn_site_lists_ipns(&mut tasks, &config, site_lists_ipns, &shutdown_rx);
         tasks.spawn({
             let config = config.clone();
             let store = store.clone();
@@ -484,6 +496,7 @@ async fn run_background_tasks(
                     ipfs_pinner,
                     chain_indexed_publisher,
                     amount_statistics_ipns_publisher,
+                    site_lists_ipns_publisher,
                     pin_lifecycle,
                     chain_canonicality,
                     status,
@@ -562,6 +575,22 @@ fn spawn_amount_statistics_ipns(
     } else {
         None
     }
+}
+
+/// Starts the site-lists IPNS publisher task and returns its publisher when at least one
+/// site-list provider is configured. Without one, nothing is published and no upstream is read.
+fn spawn_site_lists_ipns(
+    tasks: &mut JoinSet<Result<()>>,
+    config: &Config,
+    site_lists_ipns: (IpnsPublisher, IpnsPublisherTask),
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Option<IpnsPublisher> {
+    if config.chain_indexed.site_lists.providers.is_empty() {
+        return None;
+    }
+    let (publisher, task) = site_lists_ipns;
+    spawn_ipns_task(tasks, task, shutdown_rx, "site-lists IPNS publisher task");
+    Some(publisher)
 }
 
 /// Runs an IPNS publisher task as a background task until shutdown.

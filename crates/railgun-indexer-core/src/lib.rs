@@ -15,6 +15,7 @@ pub mod publication_sequence;
 pub mod publish;
 pub mod publisher_lock;
 pub mod scrape;
+pub mod site_lists;
 pub mod snapshot;
 pub mod status;
 pub mod store;

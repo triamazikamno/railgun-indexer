@@ -18,6 +18,10 @@ use tokio::sync::{
 };
 use tracing::{info, warn};
 
+mod site_lists;
+
+pub use site_lists::ActiveSiteListsManifest;
+
 pub struct Audit;
 
 #[derive(Clone)]
@@ -300,6 +304,14 @@ impl Audit {
                     SELECT 1
                     FROM published_amount_statistics_manifest_snapshots AS edge
                     JOIN published_amount_statistics_manifests AS manifest ON manifest.id = edge.manifest_id
+                    WHERE edge.snapshot_cid = $1 AND manifest.unpinned_at IS NULL
+                )
+                OR EXISTS(SELECT 1 FROM published_site_lists_snapshots WHERE cid = $1 AND unpinned_at IS NULL)
+                OR EXISTS(SELECT 1 FROM published_site_lists_manifests WHERE cid = $1 AND unpinned_at IS NULL)
+                OR EXISTS(
+                    SELECT 1
+                    FROM published_site_lists_manifest_snapshots AS edge
+                    JOIN published_site_lists_manifests AS manifest ON manifest.id = edge.manifest_id
                     WHERE edge.snapshot_cid = $1 AND manifest.unpinned_at IS NULL
                 )
             ",
@@ -1645,122 +1657,10 @@ impl Retention {
         let swept_at = unix_seconds(now)?;
         let (mut unpinned_cids, mut failed_cids) =
             retry_pin_cleanup_debt(pool, ipfs_client, coordinator).await?;
-        let cids = sqlx::query_scalar::<_, String>(
-            r"
-            WITH candidates AS (
-                SELECT cid
-                FROM published_indexed_manifests
-                WHERE unpinned_at IS NULL
-                    AND superseded_at IS NOT NULL
-                    AND superseded_at <= to_timestamp($1)
-                UNION
-                SELECT cid
-                FROM published_indexed_artifacts
-                WHERE unpinned_at IS NULL
-                GROUP BY cid
-                HAVING MAX(last_referenced_at) <= to_timestamp($1)
-                UNION
-                SELECT cid
-                FROM published_poi_v4_manifests
-                WHERE unpinned_at IS NULL
-                    AND superseded_at IS NOT NULL
-                    AND superseded_at <= to_timestamp($1)
-                UNION
-                SELECT cid
-                FROM published_poi_v4_artifacts
-                WHERE unpinned_at IS NULL
-                GROUP BY cid
-                HAVING MAX(last_referenced_at) <= to_timestamp($1)
-                UNION
-                SELECT cid
-                FROM published_amount_statistics_manifests
-                WHERE unpinned_at IS NULL
-                    AND superseded_at IS NOT NULL
-                    AND superseded_at <= to_timestamp($1)
-                UNION
-                SELECT cid
-                FROM published_amount_statistics_snapshots
-                WHERE unpinned_at IS NULL
-                GROUP BY cid
-                HAVING MAX(last_referenced_at) <= to_timestamp($1)
-            )
-            SELECT DISTINCT candidates.cid
-            FROM candidates
-            WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM published_indexed_manifests AS active
-                    WHERE active.cid = candidates.cid
-                        AND active.ipns_published_at IS NOT NULL
-                        AND active.superseded_at IS NULL
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM published_indexed_artifacts AS active
-                    WHERE active.cid = candidates.cid
-                        AND active.unpinned_at IS NULL
-                        AND active.last_referenced_at > to_timestamp($1)
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM published_indexed_manifest_artifacts AS reference
-                    JOIN published_indexed_manifests AS manifest
-                        ON manifest.id = reference.manifest_id
-                    WHERE reference.artifact_cid = candidates.cid
-                        AND manifest.superseded_at IS NULL
-                        AND manifest.unpinned_at IS NULL
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM published_poi_v4_manifests AS manifest
-                    WHERE manifest.cid = candidates.cid
-                        AND manifest.superseded_at IS NULL
-                        AND manifest.unpinned_at IS NULL
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM published_poi_v4_artifacts AS artifact
-                    WHERE artifact.cid = candidates.cid
-                        AND artifact.unpinned_at IS NULL
-                        AND artifact.last_referenced_at > to_timestamp($1)
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM published_poi_v4_manifest_artifacts AS reference
-                    JOIN published_poi_v4_manifests AS manifest
-                        ON manifest.id = reference.manifest_id
-                    WHERE reference.artifact_cid = candidates.cid
-                        AND manifest.superseded_at IS NULL
-                        AND manifest.unpinned_at IS NULL
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM published_amount_statistics_manifests AS manifest
-                    WHERE manifest.cid = candidates.cid
-                        AND manifest.superseded_at IS NULL
-                        AND manifest.unpinned_at IS NULL
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM published_amount_statistics_snapshots AS snapshot
-                    WHERE snapshot.cid = candidates.cid
-                        AND snapshot.unpinned_at IS NULL
-                        AND snapshot.last_referenced_at > to_timestamp($1)
-                )
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM published_amount_statistics_manifest_snapshots AS reference
-                    JOIN published_amount_statistics_manifests AS manifest
-                        ON manifest.id = reference.manifest_id
-                    WHERE reference.snapshot_cid = candidates.cid
-                        AND manifest.superseded_at IS NULL
-                        AND manifest.unpinned_at IS NULL
-                )
-            ORDER BY candidates.cid ASC
-            ",
-        )
-        .bind(cutoff)
-        .fetch_all(pool)
-        .await?;
+        let cids = sqlx::query_scalar::<_, String>(RETENTION_CANDIDATES_SQL)
+            .bind(cutoff)
+            .fetch_all(pool)
+            .await?;
 
         unpinned_cids.reserve(cids.len());
         for cid_text in cids {
@@ -1871,7 +1771,7 @@ impl Retention {
             .bind(cutoff)
             .execute(&mut *tx)
             .await?;
-            Self::mark_amount_statistics_unpinned(&mut tx, &cid_text, swept_at, cutoff).await?;
+            Self::mark_snapshot_manifests_unpinned(&mut tx, &cid_text, swept_at, cutoff).await?;
             tx.commit().await?;
             info!(cid = %cid, "unpinned stale railgun-indexer publication CID");
             unpinned_cids.push(cid);
@@ -1883,46 +1783,207 @@ impl Retention {
         })
     }
 
-    /// Marks the amount-statistics manifest and snapshot rows of an unpinned CID, in the sweep's
-    /// transaction.
-    async fn mark_amount_statistics_unpinned(
+    /// Marks the amount-statistics and site-list manifest and snapshot rows of an unpinned CID, in
+    /// the sweep's transaction.
+    async fn mark_snapshot_manifests_unpinned(
         tx: &mut Transaction<'_, Postgres>,
         cid_text: &str,
         swept_at: i64,
         cutoff: i64,
     ) -> Result<(), AuditError> {
-        sqlx::query(
-            r"
-            UPDATE published_amount_statistics_manifests
-            SET unpinned_at = to_timestamp($1)
-            WHERE cid = $2
-                AND unpinned_at IS NULL
-                AND superseded_at IS NOT NULL
-                AND superseded_at <= to_timestamp($3)
-            ",
-        )
-        .bind(swept_at)
-        .bind(cid_text)
-        .bind(cutoff)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query(
-            r"
-            UPDATE published_amount_statistics_snapshots
-            SET unpinned_at = to_timestamp($1)
-            WHERE cid = $2
-                AND unpinned_at IS NULL
-                AND last_referenced_at <= to_timestamp($3)
-            ",
-        )
-        .bind(swept_at)
-        .bind(cid_text)
-        .bind(cutoff)
-        .execute(&mut **tx)
-        .await?;
+        for sql in SNAPSHOT_MANIFEST_UNPIN_SQL {
+            sqlx::query(sql)
+                .bind(swept_at)
+                .bind(cid_text)
+                .bind(cutoff)
+                .execute(&mut **tx)
+                .await?;
+        }
         Ok(())
     }
 }
+
+/// Marks the rows of CID `$2` unpinned at `$1` where they are past the retention cutoff `$3`.
+const SNAPSHOT_MANIFEST_UNPIN_SQL: [&str; 4] = [
+    r"
+    UPDATE published_amount_statistics_manifests
+    SET unpinned_at = to_timestamp($1)
+    WHERE cid = $2
+        AND unpinned_at IS NULL
+        AND superseded_at IS NOT NULL
+        AND superseded_at <= to_timestamp($3)
+    ",
+    r"
+    UPDATE published_amount_statistics_snapshots
+    SET unpinned_at = to_timestamp($1)
+    WHERE cid = $2
+        AND unpinned_at IS NULL
+        AND last_referenced_at <= to_timestamp($3)
+    ",
+    r"
+    UPDATE published_site_lists_manifests
+    SET unpinned_at = to_timestamp($1)
+    WHERE cid = $2
+        AND unpinned_at IS NULL
+        AND superseded_at IS NOT NULL
+        AND superseded_at <= to_timestamp($3)
+    ",
+    r"
+    UPDATE published_site_lists_snapshots
+    SET unpinned_at = to_timestamp($1)
+    WHERE cid = $2
+        AND unpinned_at IS NULL
+        AND last_referenced_at <= to_timestamp($3)
+    ",
+];
+
+/// CIDs past the retention cutoff `$1` that no live publication references.
+const RETENTION_CANDIDATES_SQL: &str = r"
+    WITH candidates AS (
+        SELECT cid
+        FROM published_indexed_manifests
+        WHERE unpinned_at IS NULL
+            AND superseded_at IS NOT NULL
+            AND superseded_at <= to_timestamp($1)
+        UNION
+        SELECT cid
+        FROM published_indexed_artifacts
+        WHERE unpinned_at IS NULL
+        GROUP BY cid
+        HAVING MAX(last_referenced_at) <= to_timestamp($1)
+        UNION
+        SELECT cid
+        FROM published_poi_v4_manifests
+        WHERE unpinned_at IS NULL
+            AND superseded_at IS NOT NULL
+            AND superseded_at <= to_timestamp($1)
+        UNION
+        SELECT cid
+        FROM published_poi_v4_artifacts
+        WHERE unpinned_at IS NULL
+        GROUP BY cid
+        HAVING MAX(last_referenced_at) <= to_timestamp($1)
+        UNION
+        SELECT cid
+        FROM published_amount_statistics_manifests
+        WHERE unpinned_at IS NULL
+            AND superseded_at IS NOT NULL
+            AND superseded_at <= to_timestamp($1)
+        UNION
+        SELECT cid
+        FROM published_amount_statistics_snapshots
+        WHERE unpinned_at IS NULL
+        GROUP BY cid
+        HAVING MAX(last_referenced_at) <= to_timestamp($1)
+        UNION
+        SELECT cid
+        FROM published_site_lists_manifests
+        WHERE unpinned_at IS NULL
+            AND superseded_at IS NOT NULL
+            AND superseded_at <= to_timestamp($1)
+        UNION
+        SELECT cid
+        FROM published_site_lists_snapshots
+        WHERE unpinned_at IS NULL
+        GROUP BY cid
+        HAVING MAX(last_referenced_at) <= to_timestamp($1)
+    )
+    SELECT DISTINCT candidates.cid
+    FROM candidates
+    WHERE NOT EXISTS (
+            SELECT 1
+            FROM published_indexed_manifests AS active
+            WHERE active.cid = candidates.cid
+                AND active.ipns_published_at IS NOT NULL
+                AND active.superseded_at IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_indexed_artifacts AS active
+            WHERE active.cid = candidates.cid
+                AND active.unpinned_at IS NULL
+                AND active.last_referenced_at > to_timestamp($1)
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_indexed_manifest_artifacts AS reference
+            JOIN published_indexed_manifests AS manifest
+                ON manifest.id = reference.manifest_id
+            WHERE reference.artifact_cid = candidates.cid
+                AND manifest.superseded_at IS NULL
+                AND manifest.unpinned_at IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_poi_v4_manifests AS manifest
+            WHERE manifest.cid = candidates.cid
+                AND manifest.superseded_at IS NULL
+                AND manifest.unpinned_at IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_poi_v4_artifacts AS artifact
+            WHERE artifact.cid = candidates.cid
+                AND artifact.unpinned_at IS NULL
+                AND artifact.last_referenced_at > to_timestamp($1)
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_poi_v4_manifest_artifacts AS reference
+            JOIN published_poi_v4_manifests AS manifest
+                ON manifest.id = reference.manifest_id
+            WHERE reference.artifact_cid = candidates.cid
+                AND manifest.superseded_at IS NULL
+                AND manifest.unpinned_at IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_amount_statistics_manifests AS manifest
+            WHERE manifest.cid = candidates.cid
+                AND manifest.superseded_at IS NULL
+                AND manifest.unpinned_at IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_amount_statistics_snapshots AS snapshot
+            WHERE snapshot.cid = candidates.cid
+                AND snapshot.unpinned_at IS NULL
+                AND snapshot.last_referenced_at > to_timestamp($1)
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_amount_statistics_manifest_snapshots AS reference
+            JOIN published_amount_statistics_manifests AS manifest
+                ON manifest.id = reference.manifest_id
+            WHERE reference.snapshot_cid = candidates.cid
+                AND manifest.superseded_at IS NULL
+                AND manifest.unpinned_at IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_site_lists_manifests AS manifest
+            WHERE manifest.cid = candidates.cid
+                AND manifest.superseded_at IS NULL
+                AND manifest.unpinned_at IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_site_lists_snapshots AS snapshot
+            WHERE snapshot.cid = candidates.cid
+                AND snapshot.unpinned_at IS NULL
+                AND snapshot.last_referenced_at > to_timestamp($1)
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_site_lists_manifest_snapshots AS reference
+            JOIN published_site_lists_manifests AS manifest
+                ON manifest.id = reference.manifest_id
+            WHERE reference.snapshot_cid = candidates.cid
+                AND manifest.superseded_at IS NULL
+                AND manifest.unpinned_at IS NULL
+        )
+    ORDER BY candidates.cid ASC
+";
 
 /// Rechecks under the pin-lifecycle lock that CID `$1` is still past the retention cutoff `$2`
 /// and that no live publication references it.
@@ -1971,6 +2032,21 @@ const RETENTION_STILL_ELIGIBLE_SQL: &str = r"
             OR EXISTS (
                 SELECT 1
                 FROM published_amount_statistics_snapshots
+                WHERE cid = $1 AND unpinned_at IS NULL
+                GROUP BY cid
+                HAVING MAX(last_referenced_at) <= to_timestamp($2)
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM published_site_lists_manifests
+                WHERE cid = $1
+                    AND unpinned_at IS NULL
+                    AND superseded_at IS NOT NULL
+                    AND superseded_at <= to_timestamp($2)
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM published_site_lists_snapshots
                 WHERE cid = $1 AND unpinned_at IS NULL
                 GROUP BY cid
                 HAVING MAX(last_referenced_at) <= to_timestamp($2)
@@ -2040,6 +2116,29 @@ const RETENTION_STILL_ELIGIBLE_SQL: &str = r"
             SELECT 1
             FROM published_amount_statistics_manifest_snapshots AS reference
             JOIN published_amount_statistics_manifests AS manifest
+                ON manifest.id = reference.manifest_id
+            WHERE reference.snapshot_cid = $1
+                AND manifest.superseded_at IS NULL
+                AND manifest.unpinned_at IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_site_lists_manifests AS manifest
+            WHERE manifest.cid = $1
+                AND manifest.superseded_at IS NULL
+                AND manifest.unpinned_at IS NULL
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_site_lists_snapshots AS snapshot
+            WHERE snapshot.cid = $1
+                AND snapshot.unpinned_at IS NULL
+                AND snapshot.last_referenced_at > to_timestamp($2)
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM published_site_lists_manifest_snapshots AS reference
+            JOIN published_site_lists_manifests AS manifest
                 ON manifest.id = reference.manifest_id
             WHERE reference.snapshot_cid = $1
                 AND manifest.superseded_at IS NULL
@@ -2194,6 +2293,8 @@ pub enum AuditError {
         "amount-statistics manifest references {expected} snapshots but only {actual} remain live"
     )]
     MissingAmountStatisticsSnapshots { expected: usize, actual: usize },
+    #[error("site-lists manifest references {expected} snapshots but only {actual} remain live")]
+    MissingSiteListSnapshots { expected: usize, actual: usize },
 }
 
 const fn indexed_artifact_publication_kind_str(

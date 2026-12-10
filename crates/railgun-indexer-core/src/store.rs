@@ -6,6 +6,7 @@ use alloy_primitives::{FixedBytes, U256, hex};
 use broadcaster_core::transact::MERKLE_ZERO_VALUE;
 use broadcaster_core::tree::TREE_LEAF_COUNT;
 use poi::poi::{PoiEventType, SignedBlockedShield, SignedPoiEvent};
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use thiserror::Error;
 use tracing::info;
@@ -13,7 +14,8 @@ use tracing::info;
 pub(crate) const IPNS_SEQUENCE_STATE_KEY: &str = "ipns_last_sequence";
 const CHAIN_INDEXED_IPNS_SEQUENCE_STATE_KEY: &str = "chain_indexed_ipns_last_sequence";
 const AMOUNT_STATISTICS_SEQUENCE_STATE_KEY: &str = "amount_statistics_last_sequence";
-const CURRENT_SCHEMA_VERSION: i32 = 24;
+const SITE_LISTS_SEQUENCE_STATE_KEY: &str = "site_lists_last_sequence";
+const CURRENT_SCHEMA_VERSION: i32 = 25;
 const POI_PUBLICATION_SEQUENCE: ReservedSequence = ReservedSequence {
     key: IPNS_SEQUENCE_STATE_KEY,
     field: "poi_publication_sequence",
@@ -21,6 +23,10 @@ const POI_PUBLICATION_SEQUENCE: ReservedSequence = ReservedSequence {
 const AMOUNT_STATISTICS_SEQUENCE: ReservedSequence = ReservedSequence {
     key: AMOUNT_STATISTICS_SEQUENCE_STATE_KEY,
     field: "amount_statistics_sequence",
+};
+const SITE_LISTS_SEQUENCE: ReservedSequence = ReservedSequence {
+    key: SITE_LISTS_SEQUENCE_STATE_KEY,
+    field: "site_lists_sequence",
 };
 
 /// An `indexer_state` sequence that `Store::reserve_state_sequence` advances.
@@ -583,6 +589,101 @@ impl Store {
     ) -> Result<u64, StoreError> {
         self.reserve_state_sequence(AMOUNT_STATISTICS_SEQUENCE, minimum_sequence)
             .await
+    }
+
+    /// Returns a sequence above every earlier site-list sequence and at least `minimum_sequence`.
+    pub async fn reserve_site_lists_sequence(
+        &self,
+        minimum_sequence: u64,
+    ) -> Result<u64, StoreError> {
+        self.reserve_state_sequence(SITE_LISTS_SEQUENCE, minimum_sequence)
+            .await
+    }
+
+    /// Records a provider's upstream check: a success without `failure`, otherwise the failed
+    /// check, conversion or limit. Each keeps the time of the other, so status can show both.
+    pub async fn record_site_list_check(
+        &self,
+        provider_id: &str,
+        failure: Option<&str>,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            r"
+            INSERT INTO site_lists_provider_state (
+                provider_id,
+                last_success_at,
+                last_failure,
+                last_failure_at
+            )
+            VALUES (
+                $1,
+                CASE WHEN $2::TEXT IS NULL THEN now() END,
+                $2,
+                CASE WHEN $2::TEXT IS NOT NULL THEN now() END
+            )
+            ON CONFLICT (provider_id) DO UPDATE SET
+                last_success_at = COALESCE(
+                    EXCLUDED.last_success_at,
+                    site_lists_provider_state.last_success_at
+                ),
+                last_failure = COALESCE(EXCLUDED.last_failure, site_lists_provider_state.last_failure),
+                last_failure_at = COALESCE(
+                    EXCLUDED.last_failure_at,
+                    site_lists_provider_state.last_failure_at
+                ),
+                updated_at = now()
+            ",
+        )
+        .bind(provider_id)
+        .bind(failure)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Every provider with a recorded check or published commit, by id.
+    pub async fn site_list_provider_states(
+        &self,
+    ) -> Result<Vec<StoredSiteListProviderState>, StoreError> {
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                Option<String>,
+                Option<i64>,
+                Option<String>,
+                Option<i64>,
+            ),
+        >(
+            r"
+            SELECT provider_id,
+                   published_commit,
+                   EXTRACT(EPOCH FROM last_success_at)::BIGINT,
+                   last_failure,
+                   EXTRACT(EPOCH FROM last_failure_at)::BIGINT
+            FROM site_lists_provider_state
+            ORDER BY provider_id
+            ",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(provider_id, published_commit, last_success, last_failure, last_failure_at)| {
+                    Ok(StoredSiteListProviderState {
+                        provider_id,
+                        published_commit,
+                        last_success_unix_seconds: last_success
+                            .map(|value| i64_to_u64(value, "last_success_at"))
+                            .transpose()?,
+                        last_failure,
+                        last_failure_unix_seconds: last_failure_at
+                            .map(|value| i64_to_u64(value, "last_failure_at"))
+                            .transpose()?,
+                    })
+                },
+            )
+            .collect()
     }
 
     async fn reserve_state_sequence(
@@ -2813,6 +2914,17 @@ pub struct StoredChainIndexingProgress {
     pub indexed_through_block_hash: [u8; 32],
 }
 
+/// A site-list provider's last upstream checks and the commit its active manifest entry names.
+/// `/status` reports it as is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSiteListProviderState {
+    pub provider_id: String,
+    pub published_commit: Option<String>,
+    pub last_success_unix_seconds: Option<u64>,
+    pub last_failure: Option<String>,
+    pub last_failure_unix_seconds: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredIndexedBlockHeader {
     pub block_number: u64,
@@ -3206,6 +3318,7 @@ const VERSIONED_MIGRATIONS: &[(i32, &[&str])] = &[
     (22, V22_MIGRATIONS),
     (23, V23_MIGRATIONS),
     (24, V24_MIGRATIONS),
+    (25, V25_MIGRATIONS),
 ];
 
 const V4_MIGRATIONS: &[&str] = &[
@@ -4264,6 +4377,71 @@ const V24_MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS published_amount_statistics_snapshots_retention_lookup ON published_amount_statistics_snapshots (last_referenced_at, cid) WHERE unpinned_at IS NULL",
     "CREATE INDEX IF NOT EXISTS published_amount_statistics_manifests_retention_lookup ON published_amount_statistics_manifests (superseded_at, published_at, unpinned_at, cid) WHERE unpinned_at IS NULL",
     "CREATE INDEX IF NOT EXISTS published_amount_statistics_manifest_snapshots_cid_lookup ON published_amount_statistics_manifest_snapshots (snapshot_cid, manifest_id)",
+];
+
+// Site-list snapshots and their signed manifests, retained like the amount-statistics ones, and
+// each provider's upstream check state. The sequence lives in `indexer_state`.
+const V25_MIGRATIONS: &[&str] = &[
+    r"
+    CREATE TABLE IF NOT EXISTS published_site_lists_snapshots (
+        id BIGSERIAL PRIMARY KEY,
+        provider_id TEXT NOT NULL,
+        upstream_commit TEXT NOT NULL,
+        cid TEXT NOT NULL,
+        byte_size BIGINT NOT NULL,
+        content_hash BYTEA NOT NULL CHECK (octet_length(content_hash) = 32),
+        decoded_byte_size BIGINT NOT NULL,
+        encoding_version INTEGER NOT NULL,
+        published_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_referenced_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        unpinned_at TIMESTAMPTZ,
+        UNIQUE (provider_id, upstream_commit, cid)
+    )
+    ",
+    r"
+    CREATE TABLE IF NOT EXISTS published_site_lists_manifests (
+        id BIGSERIAL PRIMARY KEY,
+        cid TEXT NOT NULL,
+        ipns_sequence BIGINT NOT NULL,
+        issued_at_ms BIGINT NOT NULL,
+        byte_size BIGINT NOT NULL,
+        content_hash BYTEA NOT NULL CHECK (octet_length(content_hash) = 32),
+        format_version INTEGER NOT NULL,
+        envelope_json TEXT NOT NULL,
+        published_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        ipns_published_at TIMESTAMPTZ,
+        superseded_at TIMESTAMPTZ,
+        unpinned_at TIMESTAMPTZ
+    )
+    ",
+    r"
+    CREATE TABLE IF NOT EXISTS published_site_lists_manifest_snapshots (
+        manifest_id BIGINT NOT NULL REFERENCES published_site_lists_manifests(id) ON DELETE CASCADE,
+        snapshot_cid TEXT NOT NULL,
+        PRIMARY KEY (manifest_id, snapshot_cid)
+    )
+    ",
+    r"
+    CREATE UNIQUE INDEX IF NOT EXISTS published_site_lists_manifests_one_pending
+    ON published_site_lists_manifests ((TRUE))
+    WHERE ipns_published_at IS NULL
+      AND superseded_at IS NULL
+      AND unpinned_at IS NULL
+    ",
+    r"
+    CREATE TABLE IF NOT EXISTS site_lists_provider_state (
+        provider_id TEXT PRIMARY KEY,
+        published_commit TEXT,
+        last_success_at TIMESTAMPTZ,
+        last_failure TEXT,
+        last_failure_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    ",
+    "CREATE INDEX IF NOT EXISTS published_site_lists_snapshots_reuse_lookup ON published_site_lists_snapshots (provider_id, upstream_commit, content_hash) WHERE unpinned_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS published_site_lists_snapshots_retention_lookup ON published_site_lists_snapshots (last_referenced_at, cid) WHERE unpinned_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS published_site_lists_manifests_retention_lookup ON published_site_lists_manifests (superseded_at, published_at, unpinned_at, cid) WHERE unpinned_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS published_site_lists_manifest_snapshots_cid_lookup ON published_site_lists_manifest_snapshots (snapshot_cid, manifest_id)",
 ];
 
 fn decode_fixed_hex<const N: usize>(

@@ -566,6 +566,66 @@ Expected result:
 - An error that the chain is indexed only below the covered block means the database has not reached it or rewound past it. Wait for indexing to pass the block, or verify the chain's next snapshot.
 - An error that the covered block hash differs from the indexed header means the snapshot was built on a block this database does not hold as canonical, usually because a reorg replaced it after publication. Verify the chain's next snapshot instead.
 
+## Site List Checks
+
+Run these checks only when `chain_indexed.site_lists.providers` lists at least
+one provider. Site-list publication runs after amount statistics in each
+chain-indexed publication cycle, and its failures never fail the other
+publications. Each snapshot is a format-only copy of the upstream file at the
+commit its entry names. The MetaMask provider copies
+[`eth-phishing-detect`](https://github.com/MetaMask/eth-phishing-detect), which
+is published under the
+[DBAD 1.2 licence](https://github.com/MetaMask/eth-phishing-detect/blob/main/LICENSE).
+
+Record `site_lists_ipns_name` from the same
+`--print-v4-poi-public-identity` run with the chain-indexed publisher key as in
+Amount Statistics Checks. Wallets need it and `manifest_signing_public_key`.
+Startup refuses a site-lists name that equals any other publisher name.
+
+Check `/status`:
+
+```bash
+curl -fsS http://127.0.0.1:8080/status
+```
+
+Expected result:
+
+- `site_lists.manifest_cid` and `site_lists.sequence` name the active manifest. When no provider's commit changes, a renewal manifest with the same entries still appears once `ipns_republish_interval` has passed.
+- `site_lists.last_error` is `null`.
+- `site_lists.providers` has one entry per configured provider. `published_commit` is the commit the active manifest names, and `last_success_unix_seconds` is recent. `last_failure` and `last_failure_unix_seconds` keep the most recent failure even after later successes. A failure newer than the last success means the manifest still carries that provider's previous entry, or none if it never succeeded.
+
+List the snapshots of the active manifest:
+
+```bash
+psql "$POSTGRES_URL" -c "
+SELECT m.ipns_sequence, s.provider_id, s.upstream_commit, s.cid
+FROM published_site_lists_manifests m
+JOIN published_site_lists_manifest_snapshots ms ON ms.manifest_id = m.id
+JOIN published_site_lists_snapshots s ON s.cid = ms.snapshot_cid
+WHERE m.ipns_published_at IS NOT NULL
+  AND m.superseded_at IS NULL
+  AND m.unpinned_at IS NULL
+ORDER BY s.provider_id;
+"
+```
+
+Check every entry against its upstream commit. The verifier loads the
+chain-indexed publisher key from the config, resolves the site-lists IPNS name,
+and verifies the manifest signature. For each entry it fetches the snapshot,
+checks it against the descriptor, downloads the upstream file at the entry's
+commit from GitHub, converts it with the configured adapter, and compares the
+blocked and allowed lists.
+
+```bash
+cargo run --release -p railgun-indexer --bin verify_site_lists --locked -- \
+  --config "$RAILGUN_INDEXER_CONFIG"
+```
+
+Expected result:
+
+- One `match provider=... commit=... blocked=... allowed=...` line per entry, then `every entry matches` and exit 0.
+- A `mismatch provider=... commit=... reason=...` line and a failure exit status mean that entry's snapshot differs from its upstream commit, or could not be fetched or checked. The reason says which. Find the cause before release.
+
 ## Fallback Checks
 
 Before enabling official wallet defaults, validate fallback behavior in a staging
@@ -596,6 +656,7 @@ The production validation passes only when all of these are true:
 - Official gateways can retrieve and verify the active manifest, catalogs, and representative chunks.
 - Public TXID chunks carry checkpoint/root metadata and verify before wallet proof use.
 - With amount statistics enabled, `verify_amount_statistics` reports that every figure matches for each chain's active snapshot.
+- With a site-list provider configured, `verify_site_lists` reports that every entry of the active manifest matches its upstream commit.
 - Squid GraphQL and RPC/archive RPC fallback behavior are validated before artifacts become the wallet default.
 
 If any release criterion fails, keep wallet defaults pointed at Squid/manual source,

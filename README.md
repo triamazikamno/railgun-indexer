@@ -49,6 +49,7 @@ Important fields:
 - `poi.base_rebuild_interval`: age at which the POI checkpoint rotates.
 - `poi.per_pair_concurrency_limit`: maximum concurrent `(list_key, chain_id)` sync workers.
 - `chain_indexed.amount_statistics.enabled`: publishes amount statistics after each chain-indexed publication cycle. Defaults to `false`. See Amount Statistics below.
+- `chain_indexed.site_lists.providers`: upstream site lists to mirror. Empty by default. See Site Lists below.
 
 See `docs/railgun-indexer-production-validation.md` for the manual production
 validation checklist before enabling chain-indexed artifacts as an official
@@ -120,10 +121,11 @@ cargo run --bin railgun-indexer -- \
 ```
 
 The command derives every field from the key it is given. With the chain-indexed
-publisher key, use `manifest_signing_public_key` and
-`amount_statistics_ipns_name` and ignore the `v4_*` fields. With the POI
-publisher key, the reverse holds: `manifest_signing_public_key` and the `v4_*`
-fields apply, and `amount_statistics_ipns_name` does not.
+publisher key, use `manifest_signing_public_key`,
+`amount_statistics_ipns_name` and `site_lists_ipns_name` and ignore the `v4_*`
+fields. With the POI publisher key, the reverse holds:
+`manifest_signing_public_key` and the `v4_*` fields apply, and the other two
+names do not.
 
 `/status` reports statistics publication under `amount_statistics`, which is
 `null` while statistics are disabled and until the first cycle runs:
@@ -156,6 +158,59 @@ a different hash. The indexer records a header only where an indexing range
 ended, so another operator's database usually has none at that block. The
 verifier then reads the records by block number and prints a note that the
 covered block hash was not checked.
+
+## Site Lists
+
+Each entry in `chain_indexed.site_lists.providers` names an upstream file in a
+GitHub repository and the adapter that reads it. The example config lists
+MetaMask's
+[`eth-phishing-detect`](https://github.com/MetaMask/eth-phishing-detect), whose
+`src/config.json` is published under the
+[DBAD 1.2 licence](https://github.com/MetaMask/eth-phishing-detect/blob/main/LICENSE).
+Thanks to MetaMask for maintaining it. With no providers, the indexer publishes
+no site-list manifest and contacts no upstream.
+
+After amount statistics, each chain-indexed publication cycle asks GitHub for
+the latest commit that changed each provider's file. When it is the commit the
+active manifest names, the indexer keeps that entry's pinned snapshot and
+downloads nothing. Otherwise it reads the file at that commit, converts it and
+pins the snapshot. A snapshot is a format-only copy of the named upstream
+commit: the blocked and allowed host lists, sorted and without duplicates, and
+nothing else. A provider whose check fails keeps its previous entry; one that
+has never succeeded is left out. When no entry changed, nothing is published
+until `ipns_republish_interval` has passed, and then the same entries go out
+under the next sequence to renew the IPNS record. A site-list failure never
+fails the other publications.
+
+The chain-indexed publisher key signs the manifest, which goes out under its
+own IPNS name derived from that key. The `--print-v4-poi-public-identity`
+command above prints it as `site_lists_ipns_name` when given the chain-indexed
+key.
+
+`/status` reports site-list publication under `site_lists`, which is `null`
+while no provider is configured and until the first cycle runs:
+
+- `manifest_cid` and `sequence`: the active manifest.
+- `last_error`: why the last cycle failed, or `null`.
+- `providers`: one object per configured provider that has been checked, with `provider_id`, `published_commit` (the commit the active manifest names), `last_success_unix_seconds`, and `last_failure` with `last_failure_unix_seconds`. A failure stays listed after later successes; compare the two times.
+
+To check every entry of the active manifest against its upstream commit, run:
+
+```bash
+cargo run --release -p railgun-indexer --bin verify_site_lists --locked -- \
+  --config config.railgun-indexer.yaml
+```
+
+The verifier loads the chain-indexed publisher key from the config to derive
+the IPNS name and check the manifest signature. It resolves the name and
+fetches the manifest and snapshots from the same gateways as
+`verify_amount_statistics`, checking each against its CID. For each entry it
+checks the snapshot against its descriptor, downloads the upstream file at the
+entry's commit, converts it with the configured adapter and compares the
+blocked and allowed lists. It prints one `match provider=...` or
+`mismatch provider=... reason=...` line per entry. It ends with
+`every entry matches` and exits 0, or exits with a failure status naming each
+provider that did not match.
 
 ## First Run
 

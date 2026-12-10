@@ -32,6 +32,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub const V4_POI_IPNS_KDF_SALT: &[u8] = b"railgun-indexer/ipns-key-derivation/v1";
 pub const V4_POI_IPNS_KDF_INFO: &[u8] = b"poi-artifact/chunked-manifest/v4";
 pub const AMOUNT_STATISTICS_IPNS_KDF_INFO: &[u8] = b"amount-statistics/snapshot-manifest/v1";
+pub const SITE_LISTS_IPNS_KDF_INFO: &[u8] = b"site-lists/snapshot-manifest/v1";
 
 const IPNS_RECORD_KEY_PREFIX: &[u8] = b"/ipns/";
 const IPFS_PATH_PREFIX: &str = "/ipfs/";
@@ -181,6 +182,17 @@ impl IpnsPublisher {
         Self::from_identity_keypair(keypair, config)
     }
 
+    pub fn new_site_lists(
+        chain_indexed_publisher_signing_key: &SigningKey,
+        config: IpnsPublisherConfig,
+    ) -> Result<(Self, IpnsPublisherTask), IpnsError> {
+        let keypair = derived_identity_keypair(
+            chain_indexed_publisher_signing_key,
+            SITE_LISTS_IPNS_KDF_INFO,
+        )?;
+        Self::from_identity_keypair(keypair, config)
+    }
+
     fn from_identity_keypair(
         keypair: identity::Keypair,
         config: IpnsPublisherConfig,
@@ -268,16 +280,18 @@ pub struct PublisherIdentities {
     pub chain_indexed: PeerId,
     pub legacy_poi: PeerId,
     pub amount_statistics: PeerId,
+    pub site_lists: PeerId,
 }
 
-/// Rejects a v4 POI identity equal to the chain-indexed one, and an amount-statistics identity
-/// equal to any of the others.
+/// Rejects a v4 POI identity equal to the chain-indexed one, and an amount-statistics or
+/// site-list identity equal to any of the others.
 pub fn validate_publisher_identities(identities: &PublisherIdentities) -> Result<(), IpnsError> {
     let PublisherIdentities {
         v4_poi,
         chain_indexed,
         legacy_poi,
         amount_statistics,
+        site_lists,
     } = *identities;
     let rejected_pairs = [
         ("v4 POI", v4_poi, "chain-indexed", chain_indexed),
@@ -294,6 +308,15 @@ pub fn validate_publisher_identities(identities: &PublisherIdentities) -> Result
             legacy_poi,
         ),
         ("amount-statistics", amount_statistics, "v4 POI", v4_poi),
+        ("site-lists", site_lists, "chain-indexed", chain_indexed),
+        ("site-lists", site_lists, "legacy POI", legacy_poi),
+        ("site-lists", site_lists, "v4 POI", v4_poi),
+        (
+            "site-lists",
+            site_lists,
+            "amount-statistics",
+            amount_statistics,
+        ),
     ];
     for (left, peer_id, right, other) in rejected_pairs {
         if peer_id == other {
@@ -499,6 +522,15 @@ pub fn amount_statistics_public_identity(
     derived_public_identity(
         chain_indexed_publisher_signing_key,
         AMOUNT_STATISTICS_IPNS_KDF_INFO,
+    )
+}
+
+pub fn site_lists_public_identity(
+    chain_indexed_publisher_signing_key: &SigningKey,
+) -> Result<DerivedPublicIdentity, IpnsError> {
+    derived_public_identity(
+        chain_indexed_publisher_signing_key,
+        SITE_LISTS_IPNS_KDF_INFO,
     )
 }
 
@@ -1130,6 +1162,14 @@ mod tests {
         "12D3KooWNDoX5GvtCYZxq61RPNan5DkcCja5DnosB6bbJByTEtL3";
     const AMOUNT_STATISTICS_VECTOR_IPNS_NAME: &str =
         "k51qzi5uqu5dkryf96orv3p8eanrw5v1fcluj6e0aw7t8kuexerybwex6p3y1w";
+    const SITE_LISTS_VECTOR_PUBLIC_KEY: [u8; 32] = [
+        0xeb, 0x80, 0xb2, 0xcf, 0x71, 0x56, 0x58, 0xa1, 0xff, 0x4d, 0x0e, 0x1c, 0x2b, 0xb3, 0xd0,
+        0xb9, 0x30, 0x3e, 0xf3, 0xc1, 0x86, 0xad, 0x09, 0xaf, 0x2c, 0x4c, 0x94, 0x29, 0xdb, 0x65,
+        0x30, 0x3d,
+    ];
+    const SITE_LISTS_VECTOR_PEER_ID: &str = "12D3KooWRffoKLRbSgVU3KBptF3NZyhgAtiMtrtaWaaSiqFcs9kY";
+    const SITE_LISTS_VECTOR_IPNS_NAME: &str =
+        "k51qzi5uqu5dm1wa9bt018ch9jb5lju9hmczajllsxryjnhp9b78bk2ek2jayl";
 
     #[test]
     fn v4_poi_hkdf_vector_matches_shared_public_identity() {
@@ -1199,50 +1239,45 @@ mod tests {
     }
 
     #[test]
+    fn site_lists_hkdf_vector_matches_public_identity() {
+        assert_eq!(SITE_LISTS_IPNS_KDF_INFO, b"site-lists/snapshot-manifest/v1");
+        let chain_indexed_key = SigningKey::from_bytes(&VECTOR_ROOT_SEED);
+        let identity = site_lists_public_identity(&chain_indexed_key).expect("site-list identity");
+
+        assert_eq!(identity.ed25519_public_key, SITE_LISTS_VECTOR_PUBLIC_KEY);
+        assert_eq!(identity.peer_id.to_string(), SITE_LISTS_VECTOR_PEER_ID);
+        assert_eq!(identity.ipns_name, SITE_LISTS_VECTOR_IPNS_NAME);
+
+        let (publisher, _task) = IpnsPublisher::new_site_lists(&chain_indexed_key, test_config())
+            .expect("site-list publisher");
+        assert_eq!(publisher.peer_id(), identity.peer_id);
+    }
+
+    #[test]
     fn every_publisher_identity_collision_is_rejected() {
-        let distinct = PublisherIdentities {
+        let distinct = || PublisherIdentities {
             v4_poi: test_peer_id(2),
             chain_indexed: test_peer_id(3),
             legacy_poi: test_peer_id(4),
             amount_statistics: test_peer_id(5),
+            site_lists: test_peer_id(6),
         };
-        validate_publisher_identities(&distinct).expect("distinct identities");
+        validate_publisher_identities(&distinct()).expect("distinct identities");
 
         let collisions = [
-            (
-                PublisherIdentities {
-                    chain_indexed: distinct.v4_poi,
-                    ..distinct
-                },
-                "v4 POI",
-                "chain-indexed",
-            ),
-            (
-                PublisherIdentities {
-                    chain_indexed: distinct.amount_statistics,
-                    ..distinct
-                },
-                "amount-statistics",
-                "chain-indexed",
-            ),
-            (
-                PublisherIdentities {
-                    legacy_poi: distinct.amount_statistics,
-                    ..distinct
-                },
-                "amount-statistics",
-                "legacy POI",
-            ),
-            (
-                PublisherIdentities {
-                    v4_poi: distinct.amount_statistics,
-                    ..distinct
-                },
-                "amount-statistics",
-                "v4 POI",
-            ),
+            ("v4 POI", "chain-indexed"),
+            ("amount-statistics", "chain-indexed"),
+            ("amount-statistics", "legacy POI"),
+            ("amount-statistics", "v4 POI"),
+            ("site-lists", "chain-indexed"),
+            ("site-lists", "legacy POI"),
+            ("site-lists", "v4 POI"),
+            ("site-lists", "amount-statistics"),
         ];
-        for (identities, expected_left, expected_right) in collisions {
+        for (expected_left, expected_right) in collisions {
+            let mut identities = distinct();
+            let peer_id = *publisher_identity_mut(&mut identities, expected_left);
+            *publisher_identity_mut(&mut identities, expected_right) = peer_id;
             let error = validate_publisher_identities(&identities)
                 .expect_err("colliding identities are rejected");
             assert!(
@@ -1253,6 +1288,20 @@ mod tests {
                 ),
                 "unexpected error: {error:?}"
             );
+        }
+    }
+
+    fn publisher_identity_mut<'a>(
+        identities: &'a mut PublisherIdentities,
+        label: &str,
+    ) -> &'a mut PeerId {
+        match label {
+            "v4 POI" => &mut identities.v4_poi,
+            "chain-indexed" => &mut identities.chain_indexed,
+            "legacy POI" => &mut identities.legacy_poi,
+            "amount-statistics" => &mut identities.amount_statistics,
+            "site-lists" => &mut identities.site_lists,
+            _ => panic!("unknown publisher identity {label}"),
         }
     }
 
